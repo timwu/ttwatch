@@ -10,6 +10,11 @@
 #include <stdint.h>
 #include <libusb.h>
 
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/hid/IOHIDManager.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,13 +36,20 @@ extern "C" {
 /*****************************************************************************/
 typedef struct
 {
+#ifdef __APPLE__
+    IOHIDManagerRef hid_manager;
+    IOHIDDeviceRef hid_device;
+    uint8_t     rx_buffer[512];
+    volatile int rx_ready;
+    size_t      rx_size;
+#endif
     libusb_device_handle *device;
     int         attach_kernel_driver;
 
     uint32_t    product_id;
     uint32_t    firmware_version;
     uint32_t    ble_version;
-    const char  serial_number[64];
+    char        serial_number[64];
 
     uint16_t    usb_product_id;
 

@@ -241,21 +241,52 @@ int send_packet(TTWATCH *watch, uint8_t msg, uint8_t tx_length,
 
     print_packet(packet, packet_size);
 
-    // send the packet
-    result = libusb_interrupt_transfer(watch->device, write_usb_endpoint, packet, packet_size, &count, 10000);
-    if (result || (count != packet_size))
-        return TTWATCH_UnableToSendPacket;
+#ifdef __APPLE__
+    if (watch->hid_device)
+    {
+        watch->rx_ready = 0;
+        watch->rx_size = 0;
 
-    if (watch->usb_product_id == TOMTOM_MULTISPORT_PRODUCT_ID)
-	    packet_size = 64;
+        IOReturn ret = IOHIDDeviceSetReport(watch->hid_device, kIOHIDReportTypeOutput, 9, packet, packet_size);
+        if (ret != kIOReturnSuccess)
+            return TTWATCH_UnableToSendPacket;
 
-    // read the reply
-    unsigned timeout = 20000;   // 20 seconds for most message types
-    if (msg == MSG_FORMAT_WATCH)
-        timeout = 120000;       // formatting takes about 60 seconds, so make the timeout 120 seconds
-    result = libusb_interrupt_transfer(watch->device, read_usb_endpoint, packet, packet_size, &count, timeout);
-    if (result)
-        return TTWATCH_UnableToReceivePacket;
+        unsigned timeout = 20000;   // 20 seconds for most message types
+        if (msg == MSG_FORMAT_WATCH)
+            timeout = 120000;       // formatting takes about 60 seconds, so make the timeout 120 seconds
+
+        double timeout_sec = timeout / 1000.0;
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        while (!watch->rx_ready && (CFAbsoluteTimeGetCurrent() - start < timeout_sec))
+        {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        }
+
+        if (!watch->rx_ready)
+            return TTWATCH_UnableToReceivePacket;
+
+        size_t copy_size = watch->rx_size < sizeof(packet) ? watch->rx_size : sizeof(packet);
+        memcpy(packet, watch->rx_buffer, copy_size);
+    }
+    else
+#endif
+    {
+        // send the packet
+        result = libusb_interrupt_transfer(watch->device, write_usb_endpoint, packet, packet_size, &count, 10000);
+        if (result || (count != packet_size))
+            return TTWATCH_UnableToSendPacket;
+
+        if (watch->usb_product_id == TOMTOM_MULTISPORT_PRODUCT_ID)
+            packet_size = 64;
+
+        // read the reply
+        unsigned timeout = 20000;   // 20 seconds for most message types
+        if (msg == MSG_FORMAT_WATCH)
+            timeout = 120000;       // formatting takes about 60 seconds, so make the timeout 120 seconds
+        result = libusb_interrupt_transfer(watch->device, read_usb_endpoint, packet, packet_size, &count, timeout);
+        if (result)
+            return TTWATCH_UnableToReceivePacket;
+    }
 
     print_packet(packet, packet[1] + 2);
 
@@ -302,10 +333,131 @@ int enum_files(TTWATCH *watch, uint32_t type, FileList &files)
 extern "C"
 {
 
+#ifdef __APPLE__
+static void hid_report_callback(void *context, IOReturn result, void *sender,
+                               IOHIDReportType type, uint32_t reportID,
+                               uint8_t *report, CFIndex reportLength)
+{
+    TTWATCH *watch = (TTWATCH*)context;
+    if (watch && reportLength > 0 && reportLength <= (CFIndex)sizeof(watch->rx_buffer))
+    {
+        memcpy(watch->rx_buffer, report, reportLength);
+        watch->rx_size = reportLength;
+        watch->rx_ready = 1;
+    }
+}
+
+static int ttwatch_open_hid_device(IOHIDDeviceRef dev, const char *serial_or_name, TTWATCH **watch)
+{
+    char name[64] = {0};
+
+    CFNumberRef pidNum = (CFNumberRef)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductIDKey));
+    int pid = 0;
+    if (pidNum)
+        CFNumberGetValue(pidNum, kCFNumberIntType, &pid);
+
+    if (pid != TOMTOM_MULTISPORT_PRODUCT_ID && !IS_SPARK(pid))
+    {
+        *watch = 0;
+        return TTWATCH_NotAWatch;
+    }
+
+    if (IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone) != kIOReturnSuccess)
+    {
+        *watch = 0;
+        return TTWATCH_UnableToOpenDevice;
+    }
+
+    CFRetain(dev);
+    *watch = (TTWATCH*)calloc(1, sizeof(TTWATCH));
+    (*watch)->hid_device = dev;
+    (*watch)->usb_product_id = (uint16_t)pid;
+
+    IOHIDDeviceRegisterInputReportCallback(dev, (*watch)->rx_buffer, sizeof((*watch)->rx_buffer),
+                                          hid_report_callback, *watch);
+    IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+
+    CFStringRef ser = (CFStringRef)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDSerialNumberKey));
+    if (ser)
+        CFStringGetCString(ser, (*watch)->serial_number, sizeof((*watch)->serial_number), kCFStringEncodingUTF8);
+
+    int err = ttwatch_send_startup_message_group(*watch);
+    if (err != TTWATCH_NoError)
+    {
+        ttwatch_close(*watch);
+        *watch = 0;
+        return err;
+    }
+
+    if (ttwatch_get_watch_name(*watch, name, sizeof(name)) != TTWATCH_NoError)
+        name[0] = 0;
+
+    if (!serial_or_name ||
+        (strcasecmp(serial_or_name, (*watch)->serial_number) == 0) ||
+        (strcasecmp(serial_or_name, name) == 0))
+    {
+        ttwatch_get_product_id(*watch, &(*watch)->product_id);
+        ttwatch_get_firmware_version(*watch, &(*watch)->firmware_version);
+        ttwatch_get_ble_version(*watch, &(*watch)->ble_version);
+
+        return TTWATCH_NoError;
+    }
+    else
+    {
+        ttwatch_close(*watch);
+        *watch = 0;
+        return TTWATCH_NoMatchingWatch;
+    }
+}
+#endif
+
 //------------------------------------------------------------------------------
 // device functions
 void ttwatch_enumerate_devices(TTWATCH_DEVICE_ENUMERATOR enumerator, void *data)
 {
+#ifdef __APPLE__
+    IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (manager)
+    {
+        CFMutableDictionaryRef matchingDict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        int vid = TOMTOM_VENDOR_ID;
+        CFNumberRef vidNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vid);
+        CFDictionarySetValue(matchingDict, CFSTR(kIOHIDVendorIDKey), vidNum);
+        CFRelease(vidNum);
+
+        IOHIDManagerSetDeviceMatching(manager, matchingDict);
+        CFRelease(matchingDict);
+
+        if (IOHIDManagerOpen(manager, kIOHIDOptionsTypeNone) == kIOReturnSuccess)
+        {
+            CFSetRef deviceSet = IOHIDManagerCopyDevices(manager);
+            if (deviceSet)
+            {
+                CFIndex count = CFSetGetCount(deviceSet);
+                const void *devices[count];
+                CFSetGetValues(deviceSet, devices);
+
+                for (CFIndex i = 0; i < count; ++i)
+                {
+                    IOHIDDeviceRef dev = (IOHIDDeviceRef)devices[i];
+                    TTWATCH *watch = 0;
+                    if (ttwatch_open_hid_device(dev, 0, &watch) == TTWATCH_NoError)
+                    {
+                        int cont = enumerator(watch, data);
+                        ttwatch_close(watch);
+                        if (!cont)
+                            break;
+                    }
+                }
+                CFRelease(deviceSet);
+            }
+            IOHIDManagerClose(manager, kIOHIDOptionsTypeNone);
+        }
+        CFRelease(manager);
+        return;
+    }
+#endif
     libusb_device **list = 0;
 
     ssize_t count = libusb_get_device_list(NULL, &list);
@@ -327,6 +479,48 @@ void ttwatch_enumerate_devices(TTWATCH_DEVICE_ENUMERATOR enumerator, void *data)
 //------------------------------------------------------------------------------
 int ttwatch_open(const char *serial_or_name, TTWATCH **watch)
 {
+    *watch = 0;
+#ifdef __APPLE__
+    IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (manager)
+    {
+        CFMutableDictionaryRef matchingDict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        int vid = TOMTOM_VENDOR_ID;
+        CFNumberRef vidNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vid);
+        CFDictionarySetValue(matchingDict, CFSTR(kIOHIDVendorIDKey), vidNum);
+        CFRelease(vidNum);
+
+        IOHIDManagerSetDeviceMatching(manager, matchingDict);
+        CFRelease(matchingDict);
+
+        if (IOHIDManagerOpen(manager, kIOHIDOptionsTypeNone) == kIOReturnSuccess)
+        {
+            CFSetRef deviceSet = IOHIDManagerCopyDevices(manager);
+            if (deviceSet)
+            {
+                CFIndex count = CFSetGetCount(deviceSet);
+                const void *devices[count];
+                CFSetGetValues(deviceSet, devices);
+
+                for (CFIndex i = 0; i < count; ++i)
+                {
+                    IOHIDDeviceRef dev = (IOHIDDeviceRef)devices[i];
+                    if (ttwatch_open_hid_device(dev, serial_or_name, watch) == TTWATCH_NoError)
+                    {
+                        (*watch)->hid_manager = manager;
+                        break;
+                    }
+                }
+                CFRelease(deviceSet);
+            }
+        }
+        if (*watch)
+            return TTWATCH_NoError;
+        IOHIDManagerClose(manager, kIOHIDOptionsTypeNone);
+        CFRelease(manager);
+    }
+#endif
     libusb_device **list = 0;
 
     ssize_t count = libusb_get_device_list(NULL, &list);
@@ -346,7 +540,6 @@ int ttwatch_open_device(libusb_device *device, const char *serial_or_name, TTWAT
     struct libusb_device_descriptor desc;
     int result;
     libusb_device_handle *handle;
-    char serial[64];
     char name[64];
     int count;
     int attempts = 0;
@@ -421,7 +614,7 @@ int ttwatch_open_device(libusb_device *device, const char *serial_or_name, TTWAT
 
     // see if we can match the watch serial number or name
     if (!serial_or_name ||
-        (strcasecmp(serial_or_name, serial) == 0) ||
+        (strcasecmp(serial_or_name, (*watch)->serial_number) == 0) ||
         (strcasecmp(serial_or_name, name) == 0))
     {
         ttwatch_get_product_id(*watch, &(*watch)->product_id);
@@ -449,11 +642,31 @@ int ttwatch_close(TTWATCH *watch)
     if (watch->manifest_changed)
         RETURN_ERROR(ttwatch_write_manifest(watch));
 
-    libusb_release_interface(watch->device, 0);
+#ifdef __APPLE__
+    if (watch->hid_device)
+    {
+        IOHIDDeviceUnscheduleFromRunLoop(watch->hid_device, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+        IOHIDDeviceClose(watch->hid_device, kIOHIDOptionsTypeNone);
+        CFRelease(watch->hid_device);
+        watch->hid_device = NULL;
+    }
+    if (watch->hid_manager)
+    {
+        IOHIDManagerClose(watch->hid_manager, kIOHIDOptionsTypeNone);
+        CFRelease(watch->hid_manager);
+        watch->hid_manager = NULL;
+    }
+#endif
 
-    if (watch->attach_kernel_driver)
-        libusb_attach_kernel_driver(watch->device, 0);
-    libusb_close(watch->device);
+    if (watch->device)
+    {
+        libusb_release_interface(watch->device, 0);
+
+        if (watch->attach_kernel_driver)
+            libusb_attach_kernel_driver(watch->device, 0);
+        libusb_close(watch->device);
+        watch->device = NULL;
+    }
 
     if (watch->preferences_file)
         free(watch->preferences_file);
@@ -765,6 +978,15 @@ int ttwatch_get_serial_number(TTWATCH *watch, char *serial, size_t max_length)
         return TTWATCH_InvalidParameter;
     if (watch->current_file)
         return TTWATCH_FileOpen;
+
+#ifdef __APPLE__
+    if (watch->hid_device)
+    {
+        strncpy(serial, watch->serial_number, max_length);
+        serial[max_length - 1] = 0;
+        return TTWATCH_NoError;
+    }
+#endif
 
     libusb_device_descriptor desc;
 
