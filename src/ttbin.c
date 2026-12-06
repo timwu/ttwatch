@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <unistd.h>
 
 #include <curl/curl.h>
 
@@ -955,126 +956,441 @@ const char *create_filename(TTBIN_FILE *ttbin, const char *ext)
 
 /*****************************************************************************/
 
+#define ELEVATION_OPEN_METEO_URL    "https://api.open-meteo.com/v1/elevation"
+#define ELEVATION_OPENTOPODATA_URL  "https://api.opentopodata.org/v1/mapzen"
+#define ELEVATION_BATCH_SIZE        100
+#define ELEVATION_MIN_STEP_METERS   30.0f
+#define ELEVATION_MAX_SAMPLES       500
+
 typedef struct
 {
-    TTBIN_RECORD **data;
-    uint32_t max_count;
-    uint32_t current_count;
-
-    float elev;
-    float mult;
-} ELEV_DATA_INFO;
+    char  *data;
+    size_t size;
+    size_t capacity;
+} ELEV_RESPONSE_BUF;
 
 static size_t curl_write_data(char *ptr, size_t size, size_t nmemb, void *userdata)
 {
-    ELEV_DATA_INFO *info = (ELEV_DATA_INFO*)userdata;
-    char *s1;
-
+    ELEV_RESPONSE_BUF *buf = (ELEV_RESPONSE_BUF*)userdata;
     size_t length = size * nmemb;
 
-    /* this is a simple float-parser that maintains state between
-       invocations incase we get a single number split between
-       multiple buffers */
-    for (s1 = ptr; s1 < (ptr + length); ++s1)
+    if (length == 0)
+        return 0;
+
+    if (buf->size + length + 1 > buf->capacity)
     {
-        if (isdigit(*s1))
+        size_t new_capacity = buf->capacity ? buf->capacity * 2 : 1024;
+        while (new_capacity < buf->size + length + 1)
+            new_capacity *= 2;
+        char *new_data = (char*)realloc(buf->data, new_capacity);
+        if (!new_data)
+            return 0;
+        buf->data = new_data;
+        buf->capacity = new_capacity;
+    }
+
+    memcpy(buf->data + buf->size, ptr, length);
+    buf->size += length;
+    buf->data[buf->size] = '\0';
+
+    return length;
+}
+
+static int parse_open_meteo_json(const char *json, TTBIN_RECORD **batch, uint32_t batch_count)
+{
+    const char *p;
+    uint32_t idx = 0;
+
+    if (!json)
+        return -1;
+
+    p = strstr(json, "\"elevation\"");
+    if (!p)
+        return -1;
+    p += strlen("\"elevation\"");
+
+    while (*p && isspace((unsigned char)*p))
+        ++p;
+    if (*p != ':')
+        return -1;
+    ++p;
+
+    while (*p && isspace((unsigned char)*p))
+        ++p;
+    if (*p != '[')
+        return -1;
+    ++p;
+
+    while (*p && idx < batch_count)
+    {
+        while (*p && isspace((unsigned char)*p))
+            ++p;
+        if (*p == ']' || *p == '\0')
+            break;
+
+        if (strncmp(p, "null", 4) == 0)
         {
-            if (info->mult > 0.5f)
-                info->elev = (info->elev * 10.0f) + (*s1 - '0');
-            else
-            {
-                info->elev += info->mult * (*s1 - '0');
-                info->mult /= 10.0f;
-            }
+            batch[idx]->gps.elevation = NAN;
+            p += 4;
+            ++idx;
         }
-        else if (*s1 == '.')
-            info->mult = 0.1f;
-        else if ((*s1 == ',') || (*s1 == ']'))
+        else
         {
-            if (info->current_count < info->max_count)
-            {
-                (*info->data)->gps.elevation = info->elev;
-                ++info->current_count;
-                ++info->data;
-            }
-            info->elev = 0.0f;
-            info->mult = 1.0f;
+            char *endptr = NULL;
+            double val = strtod(p, &endptr);
+            if (endptr == p)
+                return -1;
+            batch[idx]->gps.elevation = isfinite(val) ? (float)val : NAN;
+            p = endptr;
+            ++idx;
+        }
+
+        while (*p && isspace((unsigned char)*p))
+            ++p;
+        if (*p == ',')
+            ++p;
+        else if (*p == ']')
+            break;
+        else
+            return -1;
+    }
+
+    return (int)idx;
+}
+
+static int parse_opentopodata_json(const char *json, TTBIN_RECORD **batch, uint32_t batch_count)
+{
+    const char *p;
+    uint32_t idx = 0;
+
+    if (!json)
+        return -1;
+
+    p = strstr(json, "\"results\"");
+    if (!p)
+        return -1;
+
+    while (idx < batch_count)
+    {
+        p = strstr(p, "\"elevation\"");
+        if (!p)
+            return -1;
+        p += strlen("\"elevation\"");
+
+        while (*p && isspace((unsigned char)*p))
+            ++p;
+        if (*p != ':')
+            return -1;
+        ++p;
+
+        while (*p && isspace((unsigned char)*p))
+            ++p;
+
+        if (strncmp(p, "null", 4) == 0)
+        {
+            batch[idx]->gps.elevation = NAN;
+            p += 4;
+            ++idx;
+        }
+        else
+        {
+            char *endptr = NULL;
+            double val = strtod(p, &endptr);
+            if (endptr == p)
+                return -1;
+            batch[idx]->gps.elevation = isfinite(val) ? (float)val : NAN;
+            p = endptr;
+            ++idx;
         }
     }
 
-    return length;
+    return (int)idx;
+}
+
+static int fetch_open_meteo_batch(CURL *curl, ELEV_RESPONSE_BUF *response,
+    TTBIN_RECORD **batch, uint32_t batch_count, int *rate_limited)
+{
+    char url[4096];
+    size_t pos = 0;
+    uint32_t i;
+    int n;
+    CURLcode result;
+    long http_code = 0;
+
+    n = snprintf(url, sizeof(url), "%s?latitude=", ELEVATION_OPEN_METEO_URL);
+    if (n < 0 || (size_t)n >= sizeof(url))
+        return 0;
+    pos = (size_t)n;
+
+    for (i = 0; i < batch_count; ++i)
+    {
+        n = snprintf(url + pos, sizeof(url) - pos, "%s%.6f",
+            i ? "," : "", batch[i]->gps.latitude);
+        if (n < 0 || (size_t)n >= sizeof(url) - pos)
+            return 0;
+        pos += (size_t)n;
+    }
+
+    n = snprintf(url + pos, sizeof(url) - pos, "&longitude=");
+    if (n < 0 || (size_t)n >= sizeof(url) - pos)
+        return 0;
+    pos += (size_t)n;
+
+    for (i = 0; i < batch_count; ++i)
+    {
+        n = snprintf(url + pos, sizeof(url) - pos, "%s%.6f",
+            i ? "," : "", batch[i]->gps.longitude);
+        if (n < 0 || (size_t)n >= sizeof(url) - pos)
+            return 0;
+        pos += (size_t)n;
+    }
+
+    response->size = 0;
+    if (response->data)
+        response->data[0] = '\0';
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    result = curl_easy_perform(curl);
+    if (result != CURLE_OK)
+        return 0;
+
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    if (http_code == 429)
+    {
+        *rate_limited = 1;
+        return 0;
+    }
+    if (http_code != 200)
+        return 0;
+
+    return parse_open_meteo_json(response->data, batch, batch_count) == (int)batch_count;
+}
+
+static int fetch_opentopodata_batch(CURL *curl, ELEV_RESPONSE_BUF *response,
+    TTBIN_RECORD **batch, uint32_t batch_count, int *used_before)
+{
+    char url[4096];
+    size_t pos = 0;
+    uint32_t i;
+    int n;
+    CURLcode result;
+    long http_code = 0;
+
+    if (*used_before)
+        sleep(1);
+    *used_before = 1;
+
+    n = snprintf(url, sizeof(url), "%s?locations=", ELEVATION_OPENTOPODATA_URL);
+    if (n < 0 || (size_t)n >= sizeof(url))
+        return 0;
+    pos = (size_t)n;
+
+    for (i = 0; i < batch_count; ++i)
+    {
+        n = snprintf(url + pos, sizeof(url) - pos, "%s%.6f,%.6f",
+            i ? "%7C" : "", batch[i]->gps.latitude, batch[i]->gps.longitude);
+        if (n < 0 || (size_t)n >= sizeof(url) - pos)
+            return 0;
+        pos += (size_t)n;
+    }
+
+    response->size = 0;
+    if (response->data)
+        response->data[0] = '\0';
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    result = curl_easy_perform(curl);
+    if (result != CURLE_OK)
+        return 0;
+
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    if (http_code != 200)
+        return 0;
+
+    return parse_opentopodata_json(response->data, batch, batch_count) == (int)batch_count;
 }
 
 void download_elevation_data(TTBIN_FILE *ttbin)
 {
     CURL *curl;
-    struct curl_slist *headers;
-    char *post_data;
-    char *str;
-    uint32_t i;
-    ELEV_DATA_INFO info = {0};
-    int result;
+    TTBIN_RECORD **valid_records = NULL;
+    TTBIN_RECORD **sample_records = NULL;
+    uint32_t *sample_indices = NULL;
+    uint32_t valid_count = 0;
+    uint32_t sample_count = 0;
+    uint32_t i, k, start;
+    float total_dist, step_m, last_dist;
+    ELEV_RESPONSE_BUF response = {0};
+    int open_meteo_rate_limited = 0;
+    int opentopodata_used = 0;
 
     /* only download elevation data if we have GPS records */
     if (!ttbin || !ttbin->gps_records.count || !ttbin->gps_records.records)
         return;
 
+    valid_records = (TTBIN_RECORD**)malloc(ttbin->gps_records.count * sizeof(TTBIN_RECORD*));
+    if (!valid_records)
+    {
+        fprintf(stderr, "Unable to allocate memory for elevation lookup\n");
+        return;
+    }
+
+    for (i = 0; i < ttbin->gps_records.count; ++i)
+    {
+        TTBIN_RECORD *rec = ttbin->gps_records.records[i];
+        if ((rec->gps.timestamp == 0) || ((rec->gps.latitude == 0) && (rec->gps.longitude == 0)))
+            continue;
+        valid_records[valid_count++] = rec;
+    }
+
+    if (valid_count == 0)
+    {
+        free(valid_records);
+        return;
+    }
+
+    /* Select anchor points spaced >= 30 m apart (capped at ELEVATION_MAX_SAMPLES)
+       so queries stay fast and well within public DEM API rate limits */
+    sample_indices = (uint32_t*)malloc(ELEVATION_MAX_SAMPLES * sizeof(uint32_t));
+    sample_records = (TTBIN_RECORD**)malloc(ELEVATION_MAX_SAMPLES * sizeof(TTBIN_RECORD*));
+    if (!sample_indices || !sample_records)
+    {
+        fprintf(stderr, "Unable to allocate memory for elevation lookup\n");
+        free(sample_indices);
+        free(sample_records);
+        free(valid_records);
+        return;
+    }
+
+    total_dist = valid_records[valid_count - 1]->gps.cum_distance - valid_records[0]->gps.cum_distance;
+    step_m = ELEVATION_MIN_STEP_METERS;
+    if (total_dist > ELEVATION_MIN_STEP_METERS * (float)(ELEVATION_MAX_SAMPLES - 1))
+        step_m = total_dist / (float)(ELEVATION_MAX_SAMPLES - 1);
+
+    sample_indices[sample_count] = 0;
+    sample_records[sample_count] = valid_records[0];
+    ++sample_count;
+    last_dist = valid_records[0]->gps.cum_distance;
+
+    if (total_dist > 0.0f)
+    {
+        for (i = 1; i + 1 < valid_count && sample_count + 1 < ELEVATION_MAX_SAMPLES; ++i)
+        {
+            if ((valid_records[i]->gps.cum_distance - last_dist) >= step_m)
+            {
+                sample_indices[sample_count] = i;
+                sample_records[sample_count] = valid_records[i];
+                ++sample_count;
+                last_dist = valid_records[i]->gps.cum_distance;
+            }
+        }
+    }
+    else
+    {
+        uint32_t stride = valid_count / 100;
+        if (stride < 1)
+            stride = 1;
+        for (i = stride; i + 1 < valid_count && sample_count + 1 < ELEVATION_MAX_SAMPLES; i += stride)
+        {
+            sample_indices[sample_count] = i;
+            sample_records[sample_count] = valid_records[i];
+            ++sample_count;
+        }
+    }
+
+    if (valid_count > 1 && sample_indices[sample_count - 1] != valid_count - 1)
+    {
+        sample_indices[sample_count] = valid_count - 1;
+        sample_records[sample_count] = valid_records[valid_count - 1];
+        ++sample_count;
+    }
+
     curl = curl_easy_init();
     if (!curl)
     {
         fprintf(stderr, "Unable to initialise libcurl\n");
+        free(sample_indices);
+        free(sample_records);
+        free(valid_records);
         return;
     }
 
-    /* create the post string to send to the server */
-    post_data = malloc(ttbin->gps_records.count * 52 + 10);
-    str = post_data;
-    str += sprintf(str, "[\n");
-    for (i = 0; i < ttbin->gps_records.count; ++i)
-    {
-        if (i != (ttbin->gps_records.count - 1))
-        {
-            str += sprintf(str, "   [ %f, %f ],\n",
-                ttbin->gps_records.records[i]->gps.latitude,
-                ttbin->gps_records.records[i]->gps.longitude);
-        }
-        else
-        {
-            str += sprintf(str, "   [ %f, %f ]\n",
-                ttbin->gps_records.records[i]->gps.latitude,
-                ttbin->gps_records.records[i]->gps.longitude);
-        }
-    }
-    str += sprintf(str, "]\n");
-
-    headers = curl_slist_append(NULL, "Content-Type:text/plain");
-
-    /* setup the callback function data structure */
-    info.mult = 1.0;
-    info.elev = 0.0;
-    info.data = ttbin->gps_records.records;
-    info.max_count = ttbin->gps_records.count;
-    info.current_count = 0;
-
-    /* setup the transaction */
-    curl_easy_setopt(curl, CURLOPT_URL, "https://mysports.tomtom.com/tyne/dem/fixmodel");
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, post_data);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, str - post_data);
-    curl_easy_setopt(curl, CURLOPT_POST, 1);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "TomTom");
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 50);
-    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &info);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ttwatch");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_data);
 
-    /* perform the transaction */
-    result = curl_easy_perform(curl);
-    curl_slist_free_all(headers);
+    for (start = 0; start < sample_count; start += ELEVATION_BATCH_SIZE)
+    {
+        uint32_t batch_count = sample_count - start;
+        int ok = 0;
+
+        if (batch_count > ELEVATION_BATCH_SIZE)
+            batch_count = ELEVATION_BATCH_SIZE;
+
+        if (!open_meteo_rate_limited)
+        {
+            ok = fetch_open_meteo_batch(curl, &response,
+                sample_records + start, batch_count, &open_meteo_rate_limited);
+        }
+
+        if (!ok)
+        {
+            ok = fetch_opentopodata_batch(curl, &response,
+                sample_records + start, batch_count, &opentopodata_used);
+        }
+
+        if (!ok)
+        {
+            fprintf(stderr, "Unable to download elevation data\n");
+            break;
+        }
+    }
+
+    /* Linearly interpolate elevation for intermediate GPS points between anchors */
+    for (k = 0; k + 1 < sample_count; ++k)
+    {
+        uint32_t i0 = sample_indices[k];
+        uint32_t i1 = sample_indices[k + 1];
+        float e0 = valid_records[i0]->gps.elevation;
+        float e1 = valid_records[i1]->gps.elevation;
+        float d0, d1, dd;
+
+        if (isnan(e0) || isnan(e1))
+            continue;
+
+        d0 = valid_records[i0]->gps.cum_distance;
+        d1 = valid_records[i1]->gps.cum_distance;
+        dd = d1 - d0;
+
+        for (i = i0 + 1; i < i1; ++i)
+        {
+            float t;
+            if (dd > 0.0f)
+            {
+                t = (valid_records[i]->gps.cum_distance - d0) / dd;
+                if (t < 0.0f) t = 0.0f;
+                else if (t > 1.0f) t = 1.0f;
+            }
+            else
+            {
+                t = (float)(i - i0) / (float)(i1 - i0);
+            }
+            valid_records[i]->gps.elevation = e0 + t * (e1 - e0);
+        }
+    }
+
     curl_easy_cleanup(curl);
-    if (result != CURLE_OK)
-        fprintf(stderr, "Unable to download elevation data: %d\n", result);
+    free(response.data);
+    free(sample_indices);
+    free(sample_records);
+    free(valid_records);
 }
 
 /*****************************************************************************/
